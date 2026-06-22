@@ -1,4 +1,4 @@
-import { mkdir, mkdtemp, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -238,6 +238,70 @@ describe("opencode remote execution", () => {
     expect(call?.[3].remoteExecution?.remoteCwd).toBe(managedRemoteWorkspace);
     expect(startAdapterExecutionTargetPaperclipBridge).toHaveBeenCalledTimes(1);
     expect(restoreWorkspaceFromSshExecution).toHaveBeenCalledTimes(1);
+  });
+
+  it("syncs the agent instructions bundle dir to the remote sandbox and points relative refs at it", async () => {
+    const rootDir = await mkdtemp(path.join(os.tmpdir(), "paperclip-opencode-remote-instr-"));
+    cleanupDirs.push(rootDir);
+    const workspaceDir = path.join(rootDir, "workspace");
+    await mkdir(workspaceDir, { recursive: true });
+    // A managed instructions bundle: entry file plus a sibling the agent is told to read.
+    const instructionsDir = path.join(rootDir, "instructions");
+    await mkdir(instructionsDir, { recursive: true });
+    const agentsFile = path.join(instructionsDir, "AGENTS.md");
+    await writeFile(agentsFile, "# Agent\n\n## References\n- ./HEARTBEAT.md -- read this.\n");
+    await writeFile(path.join(instructionsDir, "HEARTBEAT.md"), "# Heartbeat checklist\n");
+    const managedRemoteWorkspace = "/remote/workspace/.paperclip-runtime/runs/run-1/workspace";
+    const remoteInstructionsDir = `${managedRemoteWorkspace}/.paperclip-runtime/opencode/instructions`;
+
+    await execute({
+      runId: "run-1",
+      agent: {
+        id: "agent-1",
+        companyId: "company-1",
+        name: "OpenCode Builder",
+        adapterType: "opencode_local",
+        adapterConfig: {},
+      },
+      runtime: { sessionId: null, sessionParams: null, sessionDisplayId: null, taskKey: null },
+      config: {
+        command: "opencode",
+        model: "opencode/gpt-5-nano",
+        instructionsFilePath: agentsFile,
+      },
+      context: {
+        paperclipWorkspace: { cwd: workspaceDir, source: "project_primary" },
+      },
+      executionTransport: {
+        remoteExecution: {
+          host: "127.0.0.1",
+          port: 2222,
+          username: "fixture",
+          remoteWorkspacePath: "/remote/workspace",
+          remoteCwd: "/remote/workspace",
+          privateKey: "PRIVATE KEY",
+          knownHosts: "[127.0.0.1]:2222 ssh-ed25519 AAAA",
+          strictHostKeyChecking: true,
+        },
+      },
+      onLog: async () => {},
+    });
+
+    // The instructions bundle dir is uploaded as a 3rd synced asset (with siblings),
+    // so HEARTBEAT.md/SOUL.md/TOOLS.md are reachable in the sandbox.
+    expect(syncDirectoryToSsh).toHaveBeenCalledTimes(3);
+    expect(syncDirectoryToSsh).toHaveBeenCalledWith(expect.objectContaining({
+      localDir: instructionsDir,
+      remoteDir: remoteInstructionsDir,
+      followSymlinks: true,
+    }));
+    // The path directive in the stdin prompt resolves relative refs from the REMOTE
+    // bundle dir, not the (sandbox-absent) host path.
+    const runCall = runChildProcess.mock.calls.find(
+      (entry) => Array.isArray(entry[2]) && entry[2].includes("run"),
+    ) as [string, string, string[], { stdin?: string }] | undefined;
+    expect(runCall?.[3].stdin).toContain(`Resolve any relative file references from ${remoteInstructionsDir}/.`);
+    expect(runCall?.[3].stdin).not.toContain(instructionsDir);
   });
 
   it("fails before the remote run when the configured model is unavailable on the SSH target", async () => {
