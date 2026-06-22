@@ -363,6 +363,21 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
     let remoteRuntimeRootDir: string | null = null;
     let paperclipBridge: Awaited<ReturnType<typeof startAdapterExecutionTargetPaperclipBridge>> = null;
 
+    // Resolve the agent instructions bundle up-front so its directory (which holds
+    // AGENTS.md plus any sibling files the agent is told to read, e.g. HEARTBEAT.md /
+    // SOUL.md / TOOLS.md) can be synced to a remote execution target. Without this,
+    // those siblings are unreachable in an SSH sandbox and reads fail with
+    // "File not found" — the directive points at a host-only path that doesn't exist
+    // remotely. Mirrors the claude-local adapter.
+    const instructionsFilePath = asString(config.instructionsFilePath, "").trim();
+    const resolvedInstructionsFilePath = instructionsFilePath
+      ? path.resolve(cwd, instructionsFilePath)
+      : "";
+    const localInstructionsDir = resolvedInstructionsFilePath
+      ? path.dirname(resolvedInstructionsFilePath)
+      : "";
+    let remoteInstructionsDir: string | null = null;
+
     if (executionTarget?.kind === "remote") {
       localSkillsDir = await buildOpenCodeSkillsDir(config);
       await onLog(
@@ -390,8 +405,16 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
               localDir: localRuntimeConfigHome,
             }]
             : []),
+          ...(localInstructionsDir
+            ? [{
+              key: "instructions",
+              localDir: localInstructionsDir,
+              followSymlinks: true,
+            }]
+            : []),
         ],
       });
+      remoteInstructionsDir = preparedExecutionTargetRuntime.assetDirs.instructions ?? null;
       restoreRemoteWorkspace = () =>
         preparedExecutionTargetRuntime.restoreWorkspace((line) => onLog("stdout", line));
       effectiveExecutionCwd = preparedExecutionTargetRuntime.workspaceRemoteDir ?? effectiveExecutionCwd;
@@ -490,18 +513,27 @@ export async function execute(ctx: AdapterExecutionContext): Promise<AdapterExec
         `[paperclip] OpenCode session "${runtimeSessionId}" was saved for cwd "${runtimeSessionCwd}" and will not be resumed in "${effectiveExecutionCwd}".\n`,
       );
     }
-    const instructionsFilePath = asString(config.instructionsFilePath, "").trim();
-    const resolvedInstructionsFilePath = instructionsFilePath
-      ? path.resolve(cwd, instructionsFilePath)
-      : "";
-    const instructionsDir = resolvedInstructionsFilePath ? `${path.dirname(resolvedInstructionsFilePath)}/` : "";
+    // instructionsFilePath / resolvedInstructionsFilePath / localInstructionsDir are
+    // resolved above (before the remote-sync block). For remote targets the bundle dir
+    // was uploaded as the "instructions" asset, so point relative references at that
+    // remote dir; locally, fall back to the on-host bundle dir (unchanged behaviour).
+    const instructionsDir = remoteInstructionsDir
+      ? `${remoteInstructionsDir}/`
+      : resolvedInstructionsFilePath
+        ? `${localInstructionsDir}/`
+        : "";
     let instructionsPrefix = "";
     if (resolvedInstructionsFilePath) {
       try {
+        // Read the bundle entry from the host path (the file is local to the adapter);
+        // only the directive paths are rewritten to the remote location when remote.
         const instructionsContents = await fs.readFile(resolvedInstructionsFilePath, "utf8");
+        const directiveInstructionsPath = remoteInstructionsDir
+          ? path.posix.join(remoteInstructionsDir, path.basename(resolvedInstructionsFilePath))
+          : resolvedInstructionsFilePath;
         instructionsPrefix =
           `${instructionsContents}\n\n` +
-          `The above agent instructions were loaded from ${resolvedInstructionsFilePath}. ` +
+          `The above agent instructions were loaded from ${directiveInstructionsPath}. ` +
           `Resolve any relative file references from ${instructionsDir}.\n\n`;
       } catch (err) {
         const reason = err instanceof Error ? err.message : String(err);
